@@ -1,0 +1,2021 @@
+--[[
+    =========================================================================
+    VISUAL RAGDOLL SANDBOX — SINGLE-FILE LUAU SCRIPT (CLIENT-SIDE)
+    Работает полностью локально (визуально) в любом пустом плейсе (Just a Baseplate).
+    Данные чужой игры не используются и не требуются.
+
+    Возможности:
+    - Гладкие белые манекены в стиле референса с динамическими эмоциями (SurfaceGui, без внешних ID)
+    - Полноценные внутренние органы внутри каждого манекена (мозг, позвоночник, рёбра, пульсирующее сердце, лёгкие, желудок, печень) + режим X-Ray
+    - Реалистичная физика рэгдолла (BallSocketConstraint + лимиты углов + NoCollisionConstraint)
+    - Взаимодействие между манекенами:
+        * Медик подходит к раненому/лежащему, встаёт на колено, бинтует руку и лечит с зелёными "+" частицами
+        * Боец атакует и сбивает других в рэгдолл
+        * Обычные манекены гуляют, смотрят друг на друга и реагируют эмоциями
+    - Кнопка "Сцена лечения" — сразу спавнит пару из референса (один сидит с бинтом, второй лечит)
+    - 8 детализированных 3D-оружий/инструментов (Захват/Бросок, Катана, Молот, Бита, Пистолет, Дробовик, Ракетница, Бинт)
+    - Опциональная зелёная сетка-арена с воксельными деревьями (как на картинке)
+    - Удобное сворачиваемое GUI-меню (клавиша K — скрыть/показать меню)
+    =========================================================================
+]]
+
+-- Очистка предыдущего запуска, если скрипт запускается повторно
+if _G.VisualRagdollSandboxCleanup then
+    pcall(_G.VisualRagdollSandboxCleanup)
+    _G.VisualRagdollSandboxCleanup = nil
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Debris = game:GetService("Debris")
+local Lighting = game:GetService("Lighting")
+
+local LocalPlayer = Players.LocalPlayer
+local Mouse = LocalPlayer:GetMouse()
+local Camera = workspace.CurrentCamera
+
+-- =========================================================================
+-- СОСТОЯНИЕ И НАСТРОЙКИ
+-- =========================================================================
+local Connections = {}
+local Dummies = {}
+local ActiveBandages = {}
+
+local State = {
+    XRay = false,
+    AIEnabled = true,
+    ArenaEnabled = false,
+    SlowMo = false,
+    SelectedTool = "Grab",
+    SelectedDummy = nil,
+    MenuOpen = true,
+    Grabbing = false,
+    GrabPart = nil,
+    GrabAttachment = nil,
+    GrabAlignPos = nil,
+    GrabDistance = 12,
+    Cooldown = false,
+    DummyCounter = 0,
+}
+
+-- Корневая папка в Workspace (всё локально)
+local SandboxFolder = Instance.new("Folder")
+SandboxFolder.Name = "VisualRagdollSandbox_" .. tostring(math.random(1000, 9999))
+SandboxFolder.Parent = workspace
+
+local ArenaFolder = Instance.new("Folder")
+ArenaFolder.Name = "SandboxArena"
+ArenaFolder.Parent = SandboxFolder
+
+local FxFolder = Instance.new("Folder")
+FxFolder.Name = "SandboxFX"
+FxFolder.Parent = SandboxFolder
+
+-- Безопасный родитель для GUI
+local function getGuiParent()
+    local ok, ui = pcall(function()
+        if gethui then
+            return gethui()
+        end
+        return game:GetService("CoreGui")
+    end)
+    if ok and ui then
+        return ui
+    end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "VisualRagdollSandboxUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = getGuiParent()
+
+local function track(conn)
+    table.insert(Connections, conn)
+    return conn
+end
+
+local function getBaseFloorY()
+    local char = LocalPlayer.Character
+    if char and char:FindFirstChild("HumanoidRootPart") then
+        return char.HumanoidRootPart.Position.Y - 3
+    end
+    return 0
+end
+
+local function getSpawnPosition(offsetRight, offsetForward)
+    offsetRight = offsetRight or 0
+    offsetForward = offsetForward or 12
+    local char = LocalPlayer.Character
+    if char and char:FindFirstChild("HumanoidRootPart") then
+        local hrp = char.HumanoidRootPart
+        local pos = hrp.Position + hrp.CFrame.LookVector * offsetForward + hrp.CFrame.RightVector * offsetRight
+        return Vector3.new(pos.X, hrp.Position.Y + 1, pos.Z)
+    end
+    return Camera.CFrame.Position + Camera.CFrame.LookVector * offsetForward
+end
+
+-- =========================================================================
+-- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ СОЗДАНИЯ ДЕТАЛЕЙ
+-- =========================================================================
+local function makePart(props)
+    local p = Instance.new("Part")
+    p.Material = props.Material or Enum.Material.SmoothPlastic
+    p.Color = props.Color or Color3.fromRGB(238, 241, 246)
+    p.Size = props.Size or Vector3.new(1, 1, 1)
+    p.Anchored = props.Anchored == true
+    p.CanCollide = props.CanCollide ~= false
+    p.Massless = props.Massless == true
+    p.Transparency = props.Transparency or 0
+    p.CastShadow = props.CastShadow ~= false
+    p.TopSurface = Enum.SurfaceType.Smooth
+    p.BottomSurface = Enum.SurfaceType.Smooth
+    if props.Name then p.Name = props.Name end
+    if props.CFrame then p.CFrame = props.CFrame end
+    if props.Shape then p.Shape = props.Shape end
+    if props.Parent then p.Parent = props.Parent end
+    return p
+end
+
+local function addMesh(part, meshType, scale)
+    local m = Instance.new("SpecialMesh")
+    m.MeshType = meshType
+    if scale then m.Scale = scale end
+    m.Parent = part
+    return m
+end
+
+local function weld(part0, part1, c0)
+    local w = Instance.new("Weld")
+    w.Part0 = part0
+    w.Part1 = part1
+    w.C0 = c0 or part0.CFrame:ToObjectSpace(part1.CFrame)
+    w.Parent = part1
+    return w
+end
+
+local function noCollide(a, b)
+    local nc = Instance.new("NoCollisionConstraint")
+    nc.Part0 = a
+    nc.Part1 = b
+    nc.Parent = a
+    return nc
+end
+
+local function addCorner(guiObj, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 6)
+    c.Parent = guiObj
+    return c
+end
+
+local function addStroke(guiObj, color, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color = color or Color3.fromRGB(20, 20, 25)
+    s.Thickness = thickness or 2
+    s.Parent = guiObj
+    return s
+end
+
+-- =========================================================================
+-- ДИНАМИЧЕСКИЕ ЭМОЦИИ (В СТИЛЕ КАРТИНКИ, ЧИСТЫЙ UI БЕЗ ВНЕШНИХ АССЕТОВ)
+-- =========================================================================
+local function createFaceGui(head)
+    local sg = Instance.new("SurfaceGui")
+    sg.Name = "EmotionFace"
+    sg.Face = Enum.NormalId.Front
+    sg.SizingMode = Enum.SurfaceGuiSizingMode.FixedSize
+    sg.CanvasSize = Vector2.new(256, 256)
+    sg.AlwaysOnTop = false
+    sg.LightInfluence = 0.25
+    sg.Adornee = head
+    sg.Parent = head
+
+    local root = Instance.new("Frame")
+    root.Name = "Root"
+    root.Size = UDim2.new(1, 0, 1, 0)
+    root.BackgroundTransparency = 1
+    root.Parent = sg
+
+    -- Брови
+    local leftBrow = Instance.new("Frame")
+    leftBrow.Name = "LeftBrow"
+    leftBrow.Size = UDim2.new(0, 60, 0, 13)
+    leftBrow.Position = UDim2.new(0, 44, 0, 60)
+    leftBrow.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+    leftBrow.BorderSizePixel = 0
+    leftBrow.Parent = root
+    addCorner(leftBrow, 6)
+
+    local rightBrow = Instance.new("Frame")
+    rightBrow.Name = "RightBrow"
+    rightBrow.Size = UDim2.new(0, 60, 0, 13)
+    rightBrow.Position = UDim2.new(0, 152, 0, 60)
+    rightBrow.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+    rightBrow.BorderSizePixel = 0
+    rightBrow.Parent = root
+    addCorner(rightBrow, 6)
+
+    -- Глаза (классический прищуренный "Man Face" стиль)
+    local function makeEye(name, x)
+        local eye = Instance.new("Frame")
+        eye.Name = name
+        eye.Size = UDim2.new(0, 56, 0, 30)
+        eye.Position = UDim2.new(0, x, 0, 88)
+        eye.BackgroundColor3 = Color3.fromRGB(252, 252, 255)
+        eye.BorderSizePixel = 0
+        eye.ClipsDescendants = true
+        eye.Parent = root
+        addCorner(eye, 10)
+        addStroke(eye, Color3.fromRGB(18, 18, 22), 5)
+
+        local pupil = Instance.new("Frame")
+        pupil.Name = "Pupil"
+        pupil.Size = UDim2.new(0, 22, 0, 24)
+        pupil.Position = UDim2.new(0.5, -11, 0.5, -12)
+        pupil.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+        pupil.BorderSizePixel = 0
+        pupil.Parent = eye
+        addCorner(pupil, 12)
+
+        local shine = Instance.new("Frame")
+        shine.Size = UDim2.new(0, 7, 0, 7)
+        shine.Position = UDim2.new(0, 4, 0, 4)
+        shine.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        shine.BorderSizePixel = 0
+        shine.Parent = pupil
+        addCorner(shine, 4)
+
+        return eye, pupil
+    end
+
+    local leftEye, leftPupil = makeEye("LeftEye", 48)
+    local rightEye, rightPupil = makeEye("RightEye", 152)
+
+    -- X-глаза для KO
+    local function makeXEye(name, x)
+        local holder = Instance.new("Frame")
+        holder.Name = name
+        holder.Size = UDim2.new(0, 52, 0, 44)
+        holder.Position = UDim2.new(0, x, 0, 82)
+        holder.BackgroundTransparency = 1
+        holder.Visible = false
+        holder.Parent = root
+
+        for _, rot in ipairs({40, -40}) do
+            local bar = Instance.new("Frame")
+            bar.Size = UDim2.new(0, 52, 0, 10)
+            bar.AnchorPoint = Vector2.new(0.5, 0.5)
+            bar.Position = UDim2.new(0.5, 0, 0.5, 0)
+            bar.Rotation = rot
+            bar.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+            bar.BorderSizePixel = 0
+            bar.Parent = holder
+            addCorner(bar, 4)
+        end
+        return holder
+    end
+
+    local leftX = makeXEye("LeftX", 50)
+    local rightX = makeXEye("RightX", 154)
+
+    -- Скулы (фирменные линии как на картинке)
+    local cheekLine = Instance.new("Frame")
+    cheekLine.Name = "CheekLine"
+    cheekLine.Size = UDim2.new(0, 5, 0, 46)
+    cheekLine.Position = UDim2.new(0, 198, 0, 152)
+    cheekLine.Rotation = 16
+    cheekLine.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+    cheekLine.BorderSizePixel = 0
+    cheekLine.Parent = root
+    addCorner(cheekLine, 3)
+
+    local cheekLineSmall = Instance.new("Frame")
+    cheekLineSmall.Size = UDim2.new(0, 4, 0, 22)
+    cheekLineSmall.Position = UDim2.new(0, 206, 0, 166)
+    cheekLineSmall.Rotation = 16
+    cheekLineSmall.BackgroundColor3 = Color3.fromRGB(60, 60, 68)
+    cheekLineSmall.BorderSizePixel = 0
+    cheekLineSmall.Parent = root
+    addCorner(cheekLineSmall, 2)
+
+    -- Рот
+    local mouth = Instance.new("Frame")
+    mouth.Name = "Mouth"
+    mouth.Size = UDim2.new(0, 96, 0, 11)
+    mouth.AnchorPoint = Vector2.new(0.5, 0.5)
+    mouth.Position = UDim2.new(0.5, 0, 0, 178)
+    mouth.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+    mouth.BorderSizePixel = 0
+    mouth.Parent = root
+    addCorner(mouth, 8)
+
+    -- Улыбка (дуга-контейнер)
+    local smile = Instance.new("Frame")
+    smile.Name = "Smile"
+    smile.Size = UDim2.new(0, 108, 0, 48)
+    smile.AnchorPoint = Vector2.new(0.5, 0.5)
+    smile.Position = UDim2.new(0.5, 0, 0, 170)
+    smile.BackgroundTransparency = 1
+    smile.Visible = false
+    smile.ClipsDescendants = true
+    smile.Parent = root
+
+    local smileArc = Instance.new("Frame")
+    smileArc.Size = UDim2.new(0, 94, 0, 72)
+    smileArc.Position = UDim2.new(0.5, -47, 0, -34)
+    smileArc.BackgroundTransparency = 1
+    smileArc.Parent = smile
+    addCorner(smileArc, 36)
+    addStroke(smileArc, Color3.fromRGB(18, 18, 22), 11)
+
+    -- Хмурый рот (перевёрнутая дуга)
+    local frown = Instance.new("Frame")
+    frown.Name = "Frown"
+    frown.Size = UDim2.new(0, 104, 0, 40)
+    frown.AnchorPoint = Vector2.new(0.5, 0.5)
+    frown.Position = UDim2.new(0.5, 0, 0, 190)
+    frown.BackgroundTransparency = 1
+    frown.Visible = false
+    frown.ClipsDescendants = true
+    frown.Parent = root
+
+    local frownArc = Instance.new("Frame")
+    frownArc.Size = UDim2.new(0, 88, 0, 68)
+    frownArc.Position = UDim2.new(0.5, -44, 0, 8)
+    frownArc.BackgroundTransparency = 1
+    frownArc.Parent = frown
+    addCorner(frownArc, 34)
+    addStroke(frownArc, Color3.fromRGB(18, 18, 22), 10)
+
+    -- Капля пота (для боли/страха)
+    local sweat = Instance.new("Frame")
+    sweat.Name = "Sweat"
+    sweat.Size = UDim2.new(0, 16, 0, 26)
+    sweat.Position = UDim2.new(0, 206, 0, 56)
+    sweat.BackgroundColor3 = Color3.fromRGB(110, 195, 255)
+    sweat.BorderSizePixel = 0
+    sweat.Visible = false
+    sweat.Parent = root
+    addCorner(sweat, 10)
+
+    return {
+        Gui = sg,
+        LeftBrow = leftBrow,
+        RightBrow = rightBrow,
+        LeftEye = leftEye,
+        RightEye = rightEye,
+        LeftPupil = leftPupil,
+        RightPupil = rightPupil,
+        LeftX = leftX,
+        RightX = rightX,
+        Mouth = mouth,
+        Smile = smile,
+        Frown = frown,
+        Sweat = sweat,
+        CheekLine = cheekLine,
+    }
+end
+
+local function setEmotion(dummy, emotion)
+    if not dummy or not dummy.Face then return end
+    dummy.Emotion = emotion
+    local f = dummy.Face
+
+    -- Сброс видимости
+    f.LeftEye.Visible = true
+    f.RightEye.Visible = true
+    f.LeftX.Visible = false
+    f.RightX.Visible = false
+    f.Mouth.Visible = false
+    f.Smile.Visible = false
+    f.Frown.Visible = false
+    f.Sweat.Visible = false
+
+    -- Базовые размеры
+    f.LeftEye.Size = UDim2.new(0, 56, 0, 30)
+    f.RightEye.Size = UDim2.new(0, 56, 0, 30)
+    f.LeftEye.Position = UDim2.new(0, 48, 0, 88)
+    f.RightEye.Position = UDim2.new(0, 152, 0, 88)
+    f.LeftPupil.Size = UDim2.new(0, 22, 0, 24)
+    f.RightPupil.Size = UDim2.new(0, 22, 0, 24)
+    f.LeftPupil.Position = UDim2.new(0.5, -11, 0.5, -12)
+    f.RightPupil.Position = UDim2.new(0.5, -11, 0.5, -12)
+    f.LeftBrow.Rotation = 0
+    f.RightBrow.Rotation = 0
+    f.LeftBrow.Position = UDim2.new(0, 44, 0, 60)
+    f.RightBrow.Position = UDim2.new(0, 152, 0, 60)
+
+    if emotion == "Happy" then
+        f.Smile.Visible = true
+        f.LeftBrow.Rotation = -8
+        f.RightBrow.Rotation = 8
+        f.LeftBrow.Position = UDim2.new(0, 44, 0, 54)
+        f.RightBrow.Position = UDim2.new(0, 152, 0, 54)
+        f.LeftPupil.Position = UDim2.new(0.6, -11, 0.5, -12)
+        f.RightPupil.Position = UDim2.new(0.6, -11, 0.5, -12)
+
+    elseif emotion == "Neutral" then
+        f.Mouth.Visible = true
+        f.Mouth.Size = UDim2.new(0, 96, 0, 10)
+        f.Mouth.Position = UDim2.new(0.5, -4, 0, 178)
+        f.Mouth.Rotation = -2
+        f.LeftBrow.Rotation = 3
+        f.RightBrow.Rotation = -3
+
+    elseif emotion == "Healing" then
+        f.Mouth.Visible = true
+        f.Mouth.Size = UDim2.new(0, 82, 0, 9)
+        f.Mouth.Position = UDim2.new(0.5, -2, 0, 178)
+        f.Mouth.Rotation = -3
+        f.LeftBrow.Rotation = 8
+        f.RightBrow.Rotation = -8
+        f.LeftBrow.Position = UDim2.new(0, 44, 0, 64)
+        f.RightBrow.Position = UDim2.new(0, 152, 0, 64)
+        f.LeftPupil.Position = UDim2.new(0.32, -11, 0.6, -12)
+        f.RightPupil.Position = UDim2.new(0.32, -11, 0.6, -12)
+
+    elseif emotion == "Angry" then
+        f.Frown.Visible = true
+        f.LeftBrow.Rotation = 22
+        f.RightBrow.Rotation = -22
+        f.LeftBrow.Position = UDim2.new(0, 48, 0, 68)
+        f.RightBrow.Position = UDim2.new(0, 148, 0, 68)
+        f.LeftEye.Size = UDim2.new(0, 56, 0, 24)
+        f.RightEye.Size = UDim2.new(0, 56, 0, 24)
+
+    elseif emotion == "Scared" then
+        f.Mouth.Visible = true
+        f.Mouth.Size = UDim2.new(0, 44, 0, 44)
+        f.Mouth.Position = UDim2.new(0.5, 0, 0, 184)
+        f.Mouth.Rotation = 0
+        f.LeftEye.Size = UDim2.new(0, 58, 0, 46)
+        f.RightEye.Size = UDim2.new(0, 58, 0, 46)
+        f.LeftEye.Position = UDim2.new(0, 46, 0, 78)
+        f.RightEye.Position = UDim2.new(0, 152, 0, 78)
+        f.LeftPupil.Size = UDim2.new(0, 14, 0, 14)
+        f.RightPupil.Size = UDim2.new(0, 14, 0, 14)
+        f.LeftPupil.Position = UDim2.new(0.5, -7, 0.5, -7)
+        f.RightPupil.Position = UDim2.new(0.5, -7, 0.5, -7)
+        f.LeftBrow.Rotation = -18
+        f.RightBrow.Rotation = 18
+        f.LeftBrow.Position = UDim2.new(0, 42, 0, 48)
+        f.RightBrow.Position = UDim2.new(0, 154, 0, 48)
+        f.Sweat.Visible = true
+
+    elseif emotion == "Hurt" then
+        f.Frown.Visible = true
+        f.LeftBrow.Rotation = -16
+        f.RightBrow.Rotation = 16
+        f.LeftBrow.Position = UDim2.new(0, 44, 0, 62)
+        f.RightBrow.Position = UDim2.new(0, 152, 0, 62)
+        f.LeftEye.Size = UDim2.new(0, 56, 0, 14)
+        f.RightEye.Size = UDim2.new(0, 56, 0, 14)
+        f.LeftEye.Position = UDim2.new(0, 48, 0, 96)
+        f.RightEye.Position = UDim2.new(0, 152, 0, 96)
+        f.Sweat.Visible = true
+
+    elseif emotion == "KO" then
+        f.LeftEye.Visible = false
+        f.RightEye.Visible = false
+        f.LeftX.Visible = true
+        f.RightX.Visible = true
+        f.Mouth.Visible = true
+        f.Mouth.Size = UDim2.new(0, 64, 0, 10)
+        f.Mouth.Position = UDim2.new(0.5, 0, 0, 180)
+        f.Mouth.Rotation = 10
+        f.LeftBrow.Rotation = -10
+        f.RightBrow.Rotation = 10
+    end
+end
+
+-- =========================================================================
+-- ВНУТРЕННИЕ ОРГАНЫ (МОЗГ, ПОЗВОНОЧНИК, РЁБРА, СЕРДЦЕ, ЛЁГКИЕ, ЖЕЛУДОК, ПЕЧЕНЬ)
+-- =========================================================================
+local function createOrgans(model, head, torso)
+    local organsFolder = Instance.new("Folder")
+    organsFolder.Name = "Organs"
+    organsFolder.Parent = model
+
+    local organParts = {}
+    local function addOrgan(parentPart, name, size, color, offset, shape, meshType, meshScale)
+        local p = makePart({
+            Name = name,
+            Size = size,
+            Color = color,
+            Material = Enum.Material.SmoothPlastic,
+            CanCollide = false,
+            Massless = true,
+            CastShadow = false,
+            Shape = shape,
+            Transparency = State.XRay and 0.05 or 1,
+            CFrame = parentPart.CFrame * offset,
+            Parent = organsFolder,
+        })
+        if meshType then
+            addMesh(p, meshType, meshScale)
+        end
+        weld(parentPart, p, offset)
+        table.insert(organParts, p)
+        return p
+    end
+
+    -- Мозг (в голове, 2 полушария)
+    addOrgan(head, "BrainL", Vector3.new(0.45, 0.48, 0.65), Color3.fromRGB(245, 160, 175), CFrame.new(-0.18, 0.14, 0), Enum.PartType.Ball)
+    addOrgan(head, "BrainR", Vector3.new(0.45, 0.48, 0.65), Color3.fromRGB(245, 160, 175), CFrame.new(0.18, 0.14, 0), Enum.PartType.Ball)
+
+    -- Позвоночник (6 сегментов)
+    for i = 1, 6 do
+        local y = -0.82 + (i - 1) * 0.30
+        addOrgan(torso, "Spine" .. i, Vector3.new(0.28, 0.20, 0.26), Color3.fromRGB(235, 232, 220), CFrame.new(0, y, 0.22))
+    end
+
+    -- Рёбра (4 пары)
+    for i = 1, 4 do
+        local y = 0.08 + (i - 1) * 0.22
+        addOrgan(torso, "RibL" .. i, Vector3.new(0.55, 0.09, 0.56), Color3.fromRGB(242, 238, 224), CFrame.new(-0.34, y, -0.02))
+        addOrgan(torso, "RibR" .. i, Vector3.new(0.55, 0.09, 0.56), Color3.fromRGB(242, 238, 224), CFrame.new(0.34, y, -0.02))
+    end
+
+    -- Лёгкие
+    addOrgan(torso, "LungL", Vector3.new(0.52, 0.72, 0.45), Color3.fromRGB(240, 128, 138), CFrame.new(-0.36, 0.38, 0.02), Enum.PartType.Ball)
+    addOrgan(torso, "LungR", Vector3.new(0.52, 0.72, 0.45), Color3.fromRGB(240, 128, 138), CFrame.new(0.36, 0.38, 0.02), Enum.PartType.Ball)
+
+    -- Сердце (будет пульсировать!)
+    local heart = addOrgan(torso, "Heart", Vector3.new(0.42, 0.46, 0.38), Color3.fromRGB(220, 35, 50), CFrame.new(0.10, 0.32, -0.14), Enum.PartType.Ball)
+
+    -- Печень
+    addOrgan(torso, "Liver", Vector3.new(0.62, 0.36, 0.38), Color3.fromRGB(145, 58, 48), CFrame.new(-0.28, -0.16, -0.06), Enum.PartType.Ball)
+
+    -- Желудок
+    addOrgan(torso, "Stomach", Vector3.new(0.52, 0.42, 0.38), Color3.fromRGB(235, 165, 110), CFrame.new(0.24, -0.22, -0.04), Enum.PartType.Ball)
+
+    -- Кишечник (стилизация)
+    addOrgan(torso, "Intestine", Vector3.new(0.85, 0.40, 0.40), Color3.fromRGB(232, 138, 130), CFrame.new(0, -0.60, -0.02), Enum.PartType.Block, Enum.MeshType.Sphere, Vector3.new(1, 0.9, 0.85))
+
+    return organsFolder, organParts, heart
+end
+
+local function applyXRayToDummy(dummy, enabled)
+    if not dummy or not dummy.Model or not dummy.Model.Parent then return end
+    local damageReveal = math.clamp((100 - dummy.HP) / 160, 0, 0.45)
+    local bodyTrans = enabled and 0.68 or damageReveal
+    local organTrans = enabled and 0.04 or (damageReveal > 0.12 and math.clamp(1 - damageReveal * 2.1, 0.15, 1) or 1)
+
+    for _, p in ipairs(dummy.BodyParts) do
+        if p and p.Parent then
+            p.Transparency = bodyTrans
+        end
+    end
+    for _, p in ipairs(dummy.OrganParts) do
+        if p and p.Parent then
+            p.Transparency = organTrans
+            p.Material = enabled and Enum.Material.Neon or Enum.Material.SmoothPlastic
+        end
+    end
+end
+
+-- =========================================================================
+-- ЧАСТИЦЫ ЛЕЧЕНИЯ (ЗЕЛЁНЫЕ "+", КАК НА КАРТИНКЕ) И ЭФФЕКТЫ
+-- =========================================================================
+local function spawnHealPlusEffect(position, count)
+    count = count or 3
+    for i = 1, count do
+        local billboard = Instance.new("BillboardGui")
+        billboard.Size = UDim2.new(0, 42, 0, 42)
+        billboard.AlwaysOnTop = true
+        billboard.Adornee = nil
+
+        local anchor = makePart({
+            Size = Vector3.new(0.1, 0.1, 0.1),
+            Transparency = 1,
+            CanCollide = false,
+            Anchored = true,
+            CFrame = CFrame.new(position + Vector3.new((math.random() - 0.5) * 1.6, math.random() * 1.0, (math.random() - 0.5) * 1.6)),
+            Parent = FxFolder,
+        })
+        billboard.Adornee = anchor
+        billboard.Parent = anchor
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, 0, 1, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = "+"
+        lbl.TextColor3 = Color3.fromRGB(105, 255, 120)
+        lbl.TextStrokeColor3 = Color3.fromRGB(35, 170, 60)
+        lbl.TextStrokeTransparency = 0.2
+        lbl.Font = Enum.Font.FredokaOne
+        lbl.TextScaled = true
+        lbl.Parent = billboard
+
+        local goalPos = anchor.Position + Vector3.new((math.random() - 0.5) * 0.6, 2.2 + math.random() * 1.2, (math.random() - 0.5) * 0.6)
+        local t = TweenService:Create(anchor, TweenInfo.new(1.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {CFrame = CFrame.new(goalPos)})
+        local t2 = TweenService:Create(lbl, TweenInfo.new(1.1, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {TextTransparency = 1, TextStrokeTransparency = 1})
+        t:Play()
+        t2:Play()
+        Debris:AddItem(anchor, 1.2)
+    end
+end
+
+local function spawnImpactBurst(position, color, size, count)
+    color = color or Color3.fromRGB(255, 215, 110)
+    count = count or 6
+    for i = 1, count do
+        local p = makePart({
+            Size = Vector3.new(size or 0.25, size or 0.25, size or 0.25),
+            Color = color,
+            Material = Enum.Material.Neon,
+            CanCollide = false,
+            Anchored = true,
+            Shape = Enum.PartType.Ball,
+            CFrame = CFrame.new(position),
+            Parent = FxFolder,
+        })
+        local dir = Vector3.new(math.random() - 0.5, math.random() * 0.8 + 0.1, math.random() - 0.5).Unit
+        local target = position + dir * (math.random() * 2.5 + 1.2)
+        TweenService:Create(p, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            CFrame = CFrame.new(target),
+            Size = Vector3.new(0.05, 0.05, 0.05),
+            Transparency = 1,
+        }):Play()
+        Debris:AddItem(p, 0.4)
+    end
+end
+
+local function attachBandageVisual(dummy)
+    if not dummy or not dummy.LeftArm or dummy.BandageModel then return end
+    local arm = dummy.LeftArm
+    local band = Instance.new("Model")
+    band.Name = "BandageWrap"
+    band.Parent = dummy.Model
+
+    for i = -2, 2 do
+        local ring = makePart({
+            Name = "BandRing" .. i,
+            Size = Vector3.new(0.96, 0.22, 0.96),
+            Color = Color3.fromRGB(236, 214, 178),
+            Material = Enum.Material.Fabric,
+            CanCollide = false,
+            Massless = true,
+            CFrame = arm.CFrame * CFrame.new(0, i * 0.16, 0) * CFrame.Angles(math.rad(6), 0, math.rad(i % 2 == 0 and 5 or -5)),
+            Parent = band,
+        })
+        weld(arm, ring, CFrame.new(0, i * 0.16, 0) * CFrame.Angles(math.rad(6), 0, math.rad(i % 2 == 0 and 5 or -5)))
+    end
+    dummy.BandageModel = band
+end
+
+local function removeBandageVisual(dummy)
+    if dummy and dummy.BandageModel then
+        dummy.BandageModel:Destroy()
+        dummy.BandageModel = nil
+    end
+end
+
+-- =========================================================================
+-- СОЗДАНИЕ МАНЕКЕНА С ПОЛНОЦЕННЫМ РЭГДОЛЛОМ И ОРГАНАМИ
+-- =========================================================================
+local function connectLimb(parentPart, childPart, c0, c1, upperAngle, twistMin, twistMax)
+    local motor = Instance.new("Motor6D")
+    motor.Name = childPart.Name .. "_Motor"
+    motor.Part0 = parentPart
+    motor.Part1 = childPart
+    motor.C0 = c0
+    motor.C1 = c1
+    motor.Parent = parentPart
+
+    local att0 = Instance.new("Attachment")
+    att0.Name = childPart.Name .. "_Att0"
+    att0.CFrame = c0
+    att0.Parent = parentPart
+
+    local att1 = Instance.new("Attachment")
+    att1.Name = childPart.Name .. "_Att1"
+    att1.CFrame = c1
+    att1.Parent = childPart
+
+    local ball = Instance.new("BallSocketConstraint")
+    ball.Name = childPart.Name .. "_Socket"
+    ball.Attachment0 = att0
+    ball.Attachment1 = att1
+    ball.LimitsEnabled = true
+    ball.UpperAngle = upperAngle or 70
+    ball.TwistLimitsEnabled = true
+    ball.TwistLowerAngle = twistMin or -45
+    ball.TwistUpperAngle = twistMax or 45
+    ball.Enabled = false
+    ball.Parent = parentPart
+
+    noCollide(parentPart, childPart)
+    return {Motor = motor, Socket = ball, BaseC0 = c0, BaseC1 = c1}
+end
+
+local function setRagdoll(dummy, enabled, impulsePos, impulseVec)
+    if not dummy or not dummy.Model or not dummy.Model.Parent then return end
+    dummy.IsRagdoll = enabled
+
+    if enabled then
+        dummy.StandAnchor.Anchored = false
+        for _, j in pairs(dummy.Joints) do
+            j.Motor.Enabled = false
+            j.Socket.Enabled = true
+        end
+        for _, p in ipairs(dummy.BodyParts) do
+            p.CanCollide = true
+        end
+        if impulseVec then
+            local target = dummy.Torso
+            if impulsePos then
+                local bestDist = 999
+                for _, p in ipairs(dummy.BodyParts) do
+                    local d = (p.Position - impulsePos).Magnitude
+                    if d < bestDist then
+                        bestDist = d
+                        target = p
+                    end
+                end
+            end
+            target.AssemblyLinearVelocity = target.AssemblyLinearVelocity + impulseVec
+            target.AssemblyAngularVelocity = target.AssemblyAngularVelocity + Vector3.new(
+                math.random(-6, 6),
+                math.random(-6, 6),
+                math.random(-6, 6)
+            )
+        end
+    else
+        for _, j in pairs(dummy.Joints) do
+            j.Socket.Enabled = false
+            j.Motor.Enabled = true
+            j.Motor.C0 = j.BaseC0
+        end
+        local basePos = dummy.Torso.Position
+        local floorY = getBaseFloorY()
+        local newY = math.max(basePos.Y, floorY + 3.2)
+        local look = Vector3.new(dummy.Torso.CFrame.LookVector.X, 0, dummy.Torso.CFrame.LookVector.Z)
+        if look.Magnitude < 0.01 then look = Vector3.new(0, 0, -1) end
+        dummy.Torso.AssemblyLinearVelocity = Vector3.zero
+        dummy.Torso.AssemblyAngularVelocity = Vector3.zero
+        dummy.Torso.CFrame = CFrame.lookAt(Vector3.new(basePos.X, newY, basePos.Z), Vector3.new(basePos.X, newY, basePos.Z) + look)
+        dummy.StandAnchor.CFrame = dummy.Torso.CFrame
+        dummy.StandAnchor.Anchored = true
+        if dummy.HP > 0 and dummy.Emotion == "KO" then
+            setEmotion(dummy, "Neutral")
+        end
+    end
+end
+
+local function damageDummy(dummy, amount, hitPos, knockback)
+    if not dummy or not dummy.Model or not dummy.Model.Parent then return end
+    dummy.HP = math.clamp(dummy.HP - amount, 0, 100)
+    dummy.LastHurtTime = tick()
+    spawnImpactBurst(hitPos or dummy.Torso.Position, Color3.fromRGB(255, 110, 95), 0.22, 5)
+    applyXRayToDummy(dummy, State.XRay)
+
+    if dummy.HP <= 0 then
+        setEmotion(dummy, "KO")
+        setRagdoll(dummy, true, hitPos, knockback)
+    else
+        setEmotion(dummy, "Hurt")
+        if amount >= 18 or knockback and knockback.Magnitude >= 16 then
+            setRagdoll(dummy, true, hitPos, knockback)
+        elseif knockback then
+            dummy.Torso.AssemblyLinearVelocity = dummy.Torso.AssemblyLinearVelocity + knockback * 0.4
+        end
+    end
+
+    -- Соседние манекены пугаются, если рядом кого-то ударили
+    for _, other in ipairs(Dummies) do
+        if other ~= dummy and other.HP > 0 and other.Role == "Normal" and not other.IsRagdoll then
+            local dist = (other.Torso.Position - dummy.Torso.Position).Magnitude
+            if dist < 14 then
+                setEmotion(other, "Scared")
+                other.EmotionResetAt = tick() + 2.5
+            end
+        end
+    end
+end
+
+local function healDummy(dummy, amount)
+    if not dummy or not dummy.Model or not dummy.Model.Parent then return end
+    dummy.HP = math.clamp(dummy.HP + amount, 0, 100)
+    spawnHealPlusEffect(dummy.Head.Position + Vector3.new(0, 1.1, 0), 3)
+    applyXRayToDummy(dummy, State.XRay)
+    if dummy.HP >= 85 then
+        setEmotion(dummy, "Happy")
+        dummy.EmotionResetAt = tick() + 4.0
+        if dummy.IsRagdoll and not dummy.PoseLocked then
+            setRagdoll(dummy, false)
+        end
+    end
+end
+
+local function createDummy(role, spawnPos)
+    State.DummyCounter = State.DummyCounter + 1
+    role = role or "Normal"
+    spawnPos = spawnPos or getSpawnPosition(math.random(-4, 4), 11)
+
+    local skinColor = Color3.fromRGB(238, 241, 247)
+    if role == "Medic" then
+        skinColor = Color3.fromRGB(245, 248, 252)
+    elseif role == "Fighter" then
+        skinColor = Color3.fromRGB(230, 232, 238)
+    end
+
+    local model = Instance.new("Model")
+    model.Name = role .. "_Dummy_" .. State.DummyCounter
+    model.Parent = SandboxFolder
+
+    local function limb(name, size, isHead, roundedEnds)
+        local p = makePart({
+            Name = name,
+            Size = size,
+            Color = skinColor,
+            Material = Enum.Material.SmoothPlastic,
+            CanCollide = true,
+            CFrame = CFrame.new(spawnPos),
+            Parent = model,
+        })
+        if isHead then
+            addMesh(p, Enum.MeshType.Head, Vector3.new(1.22, 1.22, 1.22))
+        elseif roundedEnds then
+            -- Сглаживание концов конечностей для эффекта гладкого манекена из референса
+            local capTop = makePart({
+                Name = name .. "_CapTop",
+                Size = Vector3.new(size.X * 0.96, size.X * 0.96, size.Z * 0.96),
+                Color = skinColor,
+                Shape = Enum.PartType.Ball,
+                CanCollide = false,
+                Massless = true,
+                CFrame = p.CFrame * CFrame.new(0, size.Y * 0.45, 0),
+                Parent = model,
+            })
+            weld(p, capTop, CFrame.new(0, size.Y * 0.45, 0))
+            local capBot = makePart({
+                Name = name .. "_CapBot",
+                Size = Vector3.new(size.X * 0.96, size.X * 0.96, size.Z * 0.96),
+                Color = skinColor,
+                Shape = Enum.PartType.Ball,
+                CanCollide = false,
+                Massless = true,
+                CFrame = p.CFrame * CFrame.new(0, -size.Y * 0.45, 0),
+                Parent = model,
+            })
+            weld(p, capBot, CFrame.new(0, -size.Y * 0.45, 0))
+            return p, {capTop, capBot}
+        end
+        return p, {}
+    end
+
+    local torso = limb("Torso", Vector3.new(1.9, 2.0, 1.0), false, false)
+    local head = limb("Head", Vector3.new(1.2, 1.2, 1.2), true, false)
+    local leftArm, laCaps = limb("LeftArm", Vector3.new(0.85, 1.9, 0.85), false, true)
+    local rightArm, raCaps = limb("RightArm", Vector3.new(0.85, 1.9, 0.85), false, true)
+    local leftLeg, llCaps = limb("LeftLeg", Vector3.new(0.88, 1.95, 0.88), false, true)
+    local rightLeg, rlCaps = limb("RightLeg", Vector3.new(0.88, 1.95, 0.88), false, true)
+
+    -- Накопительный список всех внешних частей тела (для прозрачности X-Ray)
+    local bodyParts = {torso, head, leftArm, rightArm, leftLeg, rightLeg}
+    for _, list in ipairs({laCaps, raCaps, llCaps, rlCaps}) do
+        for _, c in ipairs(list) do table.insert(bodyParts, c) end
+    end
+
+    -- Соединения (Motor6D + BallSocketConstraint)
+    local joints = {}
+    joints.Neck = connectLimb(torso, head, CFrame.new(0, 1.05, 0), CFrame.new(0, -0.58, 0), 55, -55, 55)
+    joints.LeftShoulder = connectLimb(torso, leftArm, CFrame.new(-1.38, 0.55, 0), CFrame.new(0, 0.55, 0), 95, -60, 60)
+    joints.RightShoulder = connectLimb(torso, rightArm, CFrame.new(1.38, 0.55, 0), CFrame.new(0, 0.55, 0), 95, -60, 60)
+    joints.LeftHip = connectLimb(torso, leftLeg, CFrame.new(-0.48, -1.0, 0), CFrame.new(0, 0.92, 0), 75, -35, 35)
+    joints.RightHip = connectLimb(torso, rightLeg, CFrame.new(0.48, -1.0, 0), CFrame.new(0, 0.92, 0), 75, -35, 35)
+
+    -- Запрет столкновений между всеми основными частями одного манекена
+    local coreLimbs = {torso, head, leftArm, rightArm, leftLeg, rightLeg}
+    for i = 1, #coreLimbs do
+        for j = i + 1, #coreLimbs do
+            noCollide(coreLimbs[i], coreLimbs[j])
+        end
+    end
+
+    -- Лицо с эмоциями
+    local face = createFaceGui(head)
+
+    -- Внутренние органы
+    local organsFolder, organParts, heart = createOrgans(model, head, torso)
+
+    -- Метка роли над головой (аккуратная, маленькая)
+    local tagGui = Instance.new("BillboardGui")
+    tagGui.Size = UDim2.new(0, 96, 0, 22)
+    tagGui.StudsOffset = Vector3.new(0, 1.65, 0)
+    tagGui.AlwaysOnTop = false
+    tagGui.MaxDistance = 38
+    tagGui.Adornee = head
+    tagGui.Parent = head
+
+    local tagLbl = Instance.new("TextLabel")
+    tagLbl.Size = UDim2.new(1, 0, 1, 0)
+    tagLbl.BackgroundColor3 = role == "Medic" and Color3.fromRGB(35, 165, 85)
+        or (role == "Fighter" and Color3.fromRGB(205, 65, 65) or Color3.fromRGB(50, 58, 72))
+    tagLbl.BackgroundTransparency = 0.25
+    tagLbl.Text = role == "Medic" and "МЕДИК" or (role == "Fighter" and "БОЕЦ" or "МАНЕКЕН")
+    tagLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+    tagLbl.Font = Enum.Font.GothamBold
+    tagLbl.TextSize = 11
+    tagLbl.Parent = tagGui
+    addCorner(tagLbl, 6)
+
+    -- Удержание стоячего положения (когда не рэгдолл)
+    torso.CFrame = CFrame.new(spawnPos)
+    local standAnchor = torso
+
+    local dummy = {
+        Model = model,
+        Role = role,
+        Torso = torso,
+        Head = head,
+        LeftArm = leftArm,
+        RightArm = rightArm,
+        LeftLeg = leftLeg,
+        RightLeg = rightLeg,
+        BodyParts = bodyParts,
+        OrganParts = organParts,
+        OrgansFolder = organsFolder,
+        Heart = heart,
+        HeartBaseSize = heart.Size,
+        Joints = joints,
+        Face = face,
+        StandAnchor = standAnchor,
+        HP = 100,
+        Emotion = "Neutral",
+        EmotionResetAt = 0,
+        IsRagdoll = false,
+        PoseLocked = false,
+        BandageModel = nil,
+        Target = nil,
+        ActionTimer = 0,
+        WalkDir = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5).Unit,
+        WalkTimer = math.random() * 2 + 1,
+        LastHurtTime = 0,
+        TagLabel = tagLbl,
+    }
+
+    setEmotion(dummy, role == "Fighter" and "Angry" or (role == "Medic" and "Healing" or "Neutral"))
+    applyXRayToDummy(dummy, State.XRay)
+    table.insert(Dummies, dummy)
+    State.SelectedDummy = dummy
+    return dummy
+end
+
+-- =========================================================================
+-- СПЕЦИАЛЬНАЯ СЦЕНА ИЗ РЕФЕРЕНСА: ОДИН СИДИТ С БИНТОМ, ВТОРОЙ НА КОЛЕНЕ ЛЕЧИТ
+-- =========================================================================
+local function spawnHealSceneFromImage()
+    local center = getSpawnPosition(0, 10)
+    local floorY = getBaseFloorY()
+
+    -- Пациент (слева, сидит на земле с улыбкой, рука перевязана бинтом)
+    local patient = createDummy("Normal", Vector3.new(center.X - 2.1, floorY + 1.5, center.Z))
+    patient.HP = 65
+    patient.PoseLocked = true
+    patient.StandAnchor.Anchored = true
+    patient.Torso.CFrame = CFrame.new(center.X - 2.1, floorY + 1.8, center.Z) * CFrame.Angles(math.rad(8), math.rad(165), 0)
+    patient.Joints.LeftHip.Motor.C0 = patient.Joints.LeftHip.BaseC0 * CFrame.Angles(math.rad(85), 0, math.rad(-8))
+    patient.Joints.RightHip.Motor.C0 = patient.Joints.RightHip.BaseC0 * CFrame.Angles(math.rad(85), 0, math.rad(8))
+    patient.Joints.LeftShoulder.Motor.C0 = patient.Joints.LeftShoulder.BaseC0 * CFrame.Angles(math.rad(25), 0, math.rad(-55))
+    patient.Joints.RightShoulder.Motor.C0 = patient.Joints.RightShoulder.BaseC0 * CFrame.Angles(math.rad(-20), 0, math.rad(30))
+    patient.Joints.Neck.Motor.C0 = patient.Joints.Neck.BaseC0 * CFrame.Angles(math.rad(-4), math.rad(22), 0)
+    attachBandageVisual(patient)
+    setEmotion(patient, "Happy")
+
+    -- Медик (справа, на колене, обеими руками держит/бинтует руку пациента)
+    local medic = createDummy("Medic", Vector3.new(center.X + 1.6, floorY + 2.3, center.Z))
+    medic.PoseLocked = true
+    medic.StandAnchor.Anchored = true
+    medic.Torso.CFrame = CFrame.new(center.X + 1.5, floorY + 2.45, center.Z) * CFrame.Angles(math.rad(-14), math.rad(-135), 0)
+    medic.Joints.RightHip.Motor.C0 = medic.Joints.RightHip.BaseC0 * CFrame.Angles(math.rad(72), 0, 0)
+    medic.Joints.LeftHip.Motor.C0 = medic.Joints.LeftHip.BaseC0 * CFrame.Angles(math.rad(-18), 0, 0)
+    medic.Joints.LeftShoulder.Motor.C0 = medic.Joints.LeftShoulder.BaseC0 * CFrame.Angles(math.rad(55), 0, math.rad(-15))
+    medic.Joints.RightShoulder.Motor.C0 = medic.Joints.RightShoulder.BaseC0 * CFrame.Angles(math.rad(68), 0, math.rad(12))
+    medic.Joints.Neck.Motor.C0 = medic.Joints.Neck.BaseC0 * CFrame.Angles(math.rad(-12), math.rad(-18), 0)
+    setEmotion(medic, "Healing")
+
+    -- Зелёные плюсики между ними
+    task.spawn(function()
+        for _ = 1, 8 do
+            if not patient.Model.Parent or not medic.Model.Parent then break end
+            spawnHealPlusEffect(patient.Torso.Position + Vector3.new(1.5, 2.0, 0), 2)
+            task.wait(0.75)
+        end
+    end)
+end
+
+-- =========================================================================
+-- ОПЦИОНАЛЬНАЯ ЗЕЛЁНАЯ СЕТКА-АРЕНА (КАК НА КАРТИНКЕ)
+-- =========================================================================
+local function toggleArena(enable)
+    State.ArenaEnabled = enable
+    ArenaFolder:ClearAllChildren()
+    if not enable then return end
+
+    local center = getSpawnPosition(0, 0)
+    local floorY = getBaseFloorY()
+
+    -- Яркий зелёный пол
+    local floor = makePart({
+        Name = "GreenGridFloor",
+        Size = Vector3.new(140, 1, 140),
+        Color = Color3.fromRGB(48, 212, 92),
+        Material = Enum.Material.SmoothPlastic,
+        Anchored = true,
+        CanCollide = true,
+        CFrame = CFrame.new(center.X, floorY - 0.5, center.Z),
+        Parent = ArenaFolder,
+    })
+
+    -- Чёткая сетка (Texture-like через SurfaceGui)
+    local sg = Instance.new("SurfaceGui")
+    sg.Face = Enum.NormalId.Top
+    sg.SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud
+    sg.PixelsPerStud = 12
+    sg.Adornee = floor
+    sg.Parent = floor
+
+    local step = 8
+    local total = 140
+    for i = 0, total, step do
+        local h = Instance.new("Frame")
+        h.Size = UDim2.new(1, 0, 0, 5)
+        h.Position = UDim2.new(0, 0, i / total, 0)
+        h.BackgroundColor3 = Color3.fromRGB(28, 165, 65)
+        h.BorderSizePixel = 0
+        h.Parent = sg
+
+        local v = Instance.new("Frame")
+        v.Size = UDim2.new(0, 5, 1, 0)
+        v.Position = UDim2.new(i / total, 0, 0, 0)
+        v.BackgroundColor3 = Color3.fromRGB(28, 165, 65)
+        v.BorderSizePixel = 0
+        v.Parent = sg
+    end
+
+    -- Воксельные деревья на фоне
+    local function spawnTree(tx, tz)
+        local trunk = makePart({
+            Size = Vector3.new(2.2, 6, 2.2),
+            Color = Color3.fromRGB(115, 76, 48),
+            Material = Enum.Material.SmoothPlastic,
+            Anchored = true,
+            CFrame = CFrame.new(tx, floorY + 3, tz),
+            Parent = ArenaFolder,
+        })
+        local leaves1 = makePart({
+            Size = Vector3.new(7, 4, 7),
+            Color = Color3.fromRGB(58, 168, 72),
+            Anchored = true,
+            CFrame = CFrame.new(tx, floorY + 7.5, tz),
+            Parent = ArenaFolder,
+        })
+        local leaves2 = makePart({
+            Size = Vector3.new(4.5, 3, 4.5),
+            Color = Color3.fromRGB(72, 192, 86),
+            Anchored = true,
+            CFrame = CFrame.new(tx, floorY + 10.5, tz),
+            Parent = ArenaFolder,
+        })
+        return trunk, leaves1, leaves2
+    end
+
+    spawnTree(center.X - 38, center.Z - 32)
+    spawnTree(center.X + 42, center.Z - 28)
+    spawnTree(center.X - 44, center.Z + 25)
+    spawnTree(center.X + 35, center.Z + 38)
+end
+
+-- =========================================================================
+-- 3D МОДЕЛИ ОРУЖИЙ И ИНСТРУМЕНТОВ (В РУКЕ / КАК ВИЗУАЛЬНАЯ МОДЕЛЬ)
+-- =========================================================================
+local ActiveWeaponModel = nil
+
+local function buildWeaponModel(toolName)
+    local m = Instance.new("Model")
+    m.Name = "Held_" .. toolName
+
+    local handle = makePart({
+        Name = "Handle",
+        Size = Vector3.new(0.28, 0.28, 0.28),
+        Transparency = 1,
+        CanCollide = false,
+        Massless = true,
+        Parent = m,
+    })
+    m.PrimaryPart = handle
+
+    local function part(name, size, color, mat, offset)
+        local p = makePart({
+            Name = name,
+            Size = size,
+            Color = color,
+            Material = mat or Enum.Material.Metal,
+            CanCollide = false,
+            Massless = true,
+            CFrame = handle.CFrame * offset,
+            Parent = m,
+        })
+        weld(handle, p, offset)
+        return p
+    end
+
+    if toolName == "Katana" then
+        part("Grip", Vector3.new(0.18, 0.9, 0.18), Color3.fromRGB(35, 35, 42), Enum.Material.Fabric, CFrame.new(0, -0.35, 0))
+        part("Guard", Vector3.new(0.55, 0.08, 0.35), Color3.fromRGB(220, 180, 65), Enum.Material.Metal, CFrame.new(0, 0.12, 0))
+        part("Blade", Vector3.new(0.10, 3.1, 0.22), Color3.fromRGB(220, 232, 245), Enum.Material.Metal, CFrame.new(0, 1.7, 0))
+        part("Tip", Vector3.new(0.09, 0.55, 0.16), Color3.fromRGB(240, 246, 255), Enum.Material.Metal, CFrame.new(0, 3.45, -0.04) * CFrame.Angles(math.rad(-14), 0, 0))
+
+    elseif toolName == "Hammer" then
+        part("Shaft", Vector3.new(0.22, 3.4, 0.22), Color3.fromRGB(115, 82, 54), Enum.Material.Wood, CFrame.new(0, 1.1, 0))
+        part("Collar", Vector3.new(0.32, 0.35, 0.32), Color3.fromRGB(65, 70, 78), Enum.Material.Metal, CFrame.new(0, 2.75, 0))
+        part("Head", Vector3.new(0.95, 0.95, 1.75), Color3.fromRGB(82, 88, 98), Enum.Material.Metal, CFrame.new(0, 2.9, 0))
+        part("FaceF", Vector3.new(0.88, 0.88, 0.16), Color3.fromRGB(140, 148, 160), Enum.Material.Metal, CFrame.new(0, 2.9, -0.92))
+        part("FaceB", Vector3.new(0.88, 0.88, 0.16), Color3.fromRGB(140, 148, 160), Enum.Material.Metal, CFrame.new(0, 2.9, 0.92))
+
+    elseif toolName == "Bat" then
+        part("Grip", Vector3.new(0.18, 0.95, 0.18), Color3.fromRGB(32, 32, 36), Enum.Material.Fabric, CFrame.new(0, -0.2, 0))
+        part("Body", Vector3.new(0.24, 1.1, 0.24), Color3.fromRGB(192, 142, 86), Enum.Material.Wood, CFrame.new(0, 0.8, 0))
+        part("Barrel", Vector3.new(0.38, 1.5, 0.38), Color3.fromRGB(192, 142, 86), Enum.Material.Wood, CFrame.new(0, 2.0, 0))
+
+    elseif toolName == "Pistol" then
+        part("Grip", Vector3.new(0.24, 0.68, 0.34), Color3.fromRGB(38, 40, 46), Enum.Material.SmoothPlastic, CFrame.new(0, -0.22, 0.18) * CFrame.Angles(math.rad(-14), 0, 0))
+        part("Frame", Vector3.new(0.26, 0.26, 1.15), Color3.fromRGB(55, 60, 68), Enum.Material.Metal, CFrame.new(0, 0.14, -0.22))
+        part("Slide", Vector3.new(0.28, 0.22, 1.18), Color3.fromRGB(28, 30, 35), Enum.Material.Metal, CFrame.new(0, 0.34, -0.22))
+        part("Barrel", Vector3.new(0.14, 0.14, 0.36), Color3.fromRGB(18, 18, 22), Enum.Material.Metal, CFrame.new(0, 0.28, -0.92))
+
+    elseif toolName == "Shotgun" then
+        part("Stock", Vector3.new(0.28, 0.42, 1.1), Color3.fromRGB(122, 74, 42), Enum.Material.Wood, CFrame.new(0, -0.05, 0.95) * CFrame.Angles(math.rad(-10), 0, 0))
+        part("Receiver", Vector3.new(0.30, 0.38, 1.05), Color3.fromRGB(48, 52, 58), Enum.Material.Metal, CFrame.new(0, 0.12, 0))
+        part("Pump", Vector3.new(0.32, 0.26, 0.72), Color3.fromRGB(122, 74, 42), Enum.Material.Wood, CFrame.new(0, -0.04, -0.95))
+        part("Barrel", Vector3.new(0.18, 0.18, 2.05), Color3.fromRGB(32, 35, 40), Enum.Material.Metal, CFrame.new(0, 0.22, -1.35))
+
+    elseif toolName == "RPG" then
+        part("Tube", Vector3.new(0.55, 0.55, 3.2), Color3.fromRGB(78, 96, 62), Enum.Material.Metal, CFrame.new(0, 0.18, -0.35))
+        part("Grip", Vector3.new(0.20, 0.55, 0.26), Color3.fromRGB(42, 42, 44), Enum.Material.SmoothPlastic, CFrame.new(0, -0.25, -0.15))
+        part("Sight", Vector3.new(0.12, 0.42, 0.12), Color3.fromRGB(36, 38, 42), Enum.Material.Metal, CFrame.new(0, 0.58, -0.75))
+        part("Warhead", Vector3.new(0.46, 0.46, 0.85), Color3.fromRGB(168, 52, 48), Enum.Material.Metal, CFrame.new(0, 0.18, -2.1))
+
+    elseif toolName == "Bandage" then
+        local roll = part("Roll", Vector3.new(0.58, 0.58, 0.65), Color3.fromRGB(238, 218, 182), Enum.Material.Fabric, CFrame.new(0, 0, -0.1))
+        roll.Shape = Enum.PartType.Cylinder
+        local strip = part("Strip", Vector3.new(0.32, 0.06, 0.72), Color3.fromRGB(244, 226, 194), Enum.Material.Fabric, CFrame.new(0, 0.18, -0.45) * CFrame.Angles(math.rad(-25), 0, 0))
+        strip.Transparency = 0
+    end
+
+    return m
+end
+
+local function updateEquippedWeaponVisual()
+    if ActiveWeaponModel then
+        ActiveWeaponModel:Destroy()
+        ActiveWeaponModel = nil
+    end
+    if State.SelectedTool == "Grab" then return end
+    ActiveWeaponModel = buildWeaponModel(State.SelectedTool)
+    ActiveWeaponModel.Parent = FxFolder
+end
+
+-- Поиск манекена по любой его детали
+local function findDummyByPart(part)
+    if not part then return nil end
+    for _, d in ipairs(Dummies) do
+        if d.Model and d.Model.Parent and part:IsDescendantOf(d.Model) then
+            return d
+        end
+    end
+    return nil
+end
+
+-- =========================================================================
+-- ИСПОЛЬЗОВАНИЕ ОРУЖИЙ / ИНСТРУМЕНТОВ
+-- =========================================================================
+local function spawnTracer(fromPos, toPos, color, width)
+    local dist = (toPos - fromPos).Magnitude
+    local beam = makePart({
+        Size = Vector3.new(width or 0.1, width or 0.1, dist),
+        Color = color or Color3.fromRGB(255, 225, 130),
+        Material = Enum.Material.Neon,
+        Anchored = true,
+        CanCollide = false,
+        CFrame = CFrame.lookAt(fromPos, toPos) * CFrame.new(0, 0, -dist / 2),
+        Parent = FxFolder,
+    })
+    TweenService:Create(beam, TweenInfo.new(0.14), {Transparency = 1}):Play()
+    Debris:AddItem(beam, 0.16)
+end
+
+local function fireBullet(origin, dir, damage, knockbackPower, spread)
+    spread = spread or 0
+    local spreadDir = (dir + Vector3.new(
+        (math.random() - 0.5) * spread,
+        (math.random() - 0.5) * spread,
+        (math.random() - 0.5) * spread
+    )).Unit
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local exclude = {FxFolder}
+    if LocalPlayer.Character then table.insert(exclude, LocalPlayer.Character) end
+    params.FilterDescendantsInstances = exclude
+
+    local result = workspace:Raycast(origin, spreadDir * 160, params)
+    local hitPos = result and result.Position or (origin + spreadDir * 120)
+    spawnTracer(origin, hitPos, Color3.fromRGB(255, 225, 115), 0.08)
+
+    if result and result.Instance then
+        local dummy = findDummyByPart(result.Instance)
+        if dummy then
+            damageDummy(dummy, damage, hitPos, spreadDir * knockbackPower + Vector3.new(0, knockbackPower * 0.28, 0))
+        else
+            spawnImpactBurst(hitPos, Color3.fromRGB(255, 230, 140), 0.18, 3)
+        end
+    end
+end
+
+local function triggerExplosion(center, radius, power)
+    local sphere = makePart({
+        Size = Vector3.new(2, 2, 2),
+        Color = Color3.fromRGB(255, 145, 45),
+        Material = Enum.Material.Neon,
+        Shape = Enum.PartType.Ball,
+        Anchored = true,
+        CanCollide = false,
+        Transparency = 0.15,
+        CFrame = CFrame.new(center),
+        Parent = FxFolder,
+    })
+    TweenService:Create(sphere, TweenInfo.new(0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        Size = Vector3.new(radius * 1.4, radius * 1.4, radius * 1.4),
+        Transparency = 1,
+    }):Play()
+    Debris:AddItem(sphere, 0.5)
+    spawnImpactBurst(center, Color3.fromRGB(255, 195, 70), 0.55, 12)
+
+    for _, d in ipairs(Dummies) do
+        if d.Model and d.Model.Parent then
+            local diff = d.Torso.Position - center
+            local dist = diff.Magnitude
+            if dist <= radius then
+                local factor = 1 - (dist / radius)
+                local dir = (dist > 0.1 and diff.Unit or Vector3.new(0, 1, 0))
+                local kb = dir * (power * factor + 14) + Vector3.new(0, 22 * factor + 8, 0)
+                damageDummy(d, math.floor(45 * factor + 18), d.Torso.Position, kb)
+            end
+        end
+    end
+end
+
+local function getRaycastFromScreen(screenPos)
+    local ray = Camera:ScreenPointToRay(screenPos.X, screenPos.Y)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local exclude = {FxFolder}
+    if LocalPlayer.Character then table.insert(exclude, LocalPlayer.Character) end
+    params.FilterDescendantsInstances = exclude
+    local res = workspace:Raycast(ray.Origin, ray.Direction * 180, params)
+    if res then
+        return res.Instance, res.Position, ray.Direction
+    end
+    return nil, ray.Origin + ray.Direction * 120, ray.Direction
+end
+
+local function useSelectedTool(screenPos, touchInput)
+    if State.Cooldown then return end
+    local target, hitPos, lookDir
+    if screenPos then
+        target, hitPos, lookDir = getRaycastFromScreen(screenPos)
+    else
+        target = Mouse.Target
+        hitPos = Mouse.Hit.Position
+        lookDir = (hitPos - Camera.CFrame.Position).Unit
+    end
+    local tool = State.SelectedTool
+    local camPos = Camera.CFrame.Position
+
+    if tool == "Grab" then
+        local dummy = findDummyByPart(target)
+        if dummy and target:IsA("BasePart") then
+            State.SelectedDummy = dummy
+            if not dummy.IsRagdoll then
+                setRagdoll(dummy, true)
+            end
+            State.Grabbing = true
+            State.GrabPart = target
+            State.GrabDistance = math.clamp((target.Position - camPos).Magnitude, 6, 26)
+
+            local att = Instance.new("Attachment")
+            att.Parent = target
+            local align = Instance.new("AlignPosition")
+            align.Mode = Enum.PositionAlignmentMode.OneAttachment
+            align.Attachment0 = att
+            align.MaxForce = 45000
+            align.Responsiveness = 32
+            align.Position = target.Position
+            align.Parent = target
+
+            State.GrabAttachment = att
+            State.GrabAlignPos = align
+            State.GrabTouchInput = touchInput
+            State.GrabScreenPos = screenPos
+        end
+        return
+    end
+
+    if tool == "Bandage" then
+        local dummy = findDummyByPart(target)
+        if dummy then
+            State.SelectedDummy = dummy
+            attachBandageVisual(dummy)
+            healDummy(dummy, 38)
+        end
+        return
+    end
+
+    if tool == "Katana" then
+        State.Cooldown = true
+        task.delay(0.28, function() State.Cooldown = false end)
+        local dummy = findDummyByPart(target)
+        if dummy and (hitPos - camPos).Magnitude <= 22 then
+            damageDummy(dummy, 32, hitPos, lookDir * 24 + Vector3.new(0, 12, 0))
+            spawnImpactBurst(hitPos, Color3.fromRGB(220, 240, 255), 0.2, 6)
+        end
+
+    elseif tool == "Hammer" then
+        State.Cooldown = true
+        task.delay(0.42, function() State.Cooldown = false end)
+        local dummy = findDummyByPart(target)
+        if dummy and (hitPos - camPos).Magnitude <= 22 then
+            damageDummy(dummy, 44, hitPos, lookDir * 44 + Vector3.new(0, 22, 0))
+            spawnImpactBurst(hitPos, Color3.fromRGB(255, 220, 120), 0.35, 8)
+        end
+
+    elseif tool == "Bat" then
+        State.Cooldown = true
+        task.delay(0.32, function() State.Cooldown = false end)
+        local dummy = findDummyByPart(target)
+        if dummy and (hitPos - camPos).Magnitude <= 22 then
+            damageDummy(dummy, 22, hitPos, lookDir * 36 + Vector3.new(0, 18, 0))
+            spawnImpactBurst(hitPos, Color3.fromRGB(255, 235, 170), 0.25, 5)
+        end
+
+    elseif tool == "Pistol" then
+        State.Cooldown = true
+        task.delay(0.18, function() State.Cooldown = false end)
+        local origin = camPos + Camera.CFrame.RightVector * 0.9 - Camera.CFrame.UpVector * 0.4 + lookDir * 2.0
+        fireBullet(origin, lookDir, 24, 24, 0.01)
+
+    elseif tool == "Shotgun" then
+        State.Cooldown = true
+        task.delay(0.55, function() State.Cooldown = false end)
+        local origin = camPos + Camera.CFrame.RightVector * 0.9 - Camera.CFrame.UpVector * 0.4 + lookDir * 2.0
+        for _ = 1, 5 do
+            fireBullet(origin, lookDir, 15, 28, 0.085)
+        end
+
+    elseif tool == "RPG" then
+        State.Cooldown = true
+        task.delay(0.9, function() State.Cooldown = false end)
+        local origin = camPos + Camera.CFrame.RightVector * 1.0 - Camera.CFrame.UpVector * 0.3 + lookDir * 2.5
+        local rocket = makePart({
+            Size = Vector3.new(0.45, 0.45, 1.3),
+            Color = Color3.fromRGB(205, 65, 50),
+            Material = Enum.Material.Neon,
+            Anchored = true,
+            CanCollide = false,
+            CFrame = CFrame.lookAt(origin, origin + lookDir),
+            Parent = FxFolder,
+        })
+        task.spawn(function()
+            local pos = origin
+            for _ = 1, 55 do
+                if not rocket.Parent then break end
+                local nextPos = pos + lookDir * 3.0
+                local params = RaycastParams.new()
+                params.FilterType = Enum.RaycastFilterType.Exclude
+                params.FilterDescendantsInstances = {FxFolder}
+                local res = workspace:Raycast(pos, nextPos - pos, params)
+                if res then
+                    rocket:Destroy()
+                    triggerExplosion(res.Position, 16, 48)
+                    return
+                end
+                pos = nextPos
+                rocket.CFrame = CFrame.lookAt(pos, pos + lookDir)
+                task.wait(0.025)
+            end
+            if rocket.Parent then
+                rocket:Destroy()
+                triggerExplosion(pos, 16, 48)
+            end
+        end)
+    end
+end
+
+local function releaseGrab()
+    State.Grabbing = false
+    State.GrabTouchInput = nil
+    State.GrabScreenPos = nil
+    if State.GrabAlignPos then State.GrabAlignPos:Destroy() State.GrabAlignPos = nil end
+    if State.GrabAttachment then State.GrabAttachment:Destroy() State.GrabAttachment = nil end
+    State.GrabPart = nil
+end
+
+-- =========================================================================
+-- ИСКУССТВЕННЫЙ ИНТЕЛЛЕКТ И ВЗАИМОДЕЙСТВИЕ МЕЖДУ МАНЕКЕНАМИ
+-- =========================================================================
+local function stepAI(dt)
+    local now = tick()
+    for i = #Dummies, 1, -1 do
+        local d = Dummies[i]
+        if not d.Model or not d.Model.Parent then
+            table.remove(Dummies, i)
+        else
+            -- Пульсация сердца
+            if d.Heart and d.Heart.Parent then
+                if d.HP > 0 then
+                    local speed = d.HP < 50 and 12 or 6.5
+                    local pulse = 1 + math.sin(now * speed) * 0.14
+                    d.Heart.Size = d.HeartBaseSize * pulse
+                else
+                    d.Heart.Size = d.HeartBaseSize * 0.92
+                end
+            end
+
+            -- Возврат эмоции после шока/радости
+            if d.EmotionResetAt > 0 and now > d.EmotionResetAt and d.HP > 0 and not d.PoseLocked then
+                d.EmotionResetAt = 0
+                setEmotion(d, d.Role == "Fighter" and "Angry" or (d.Role == "Medic" and "Healing" or "Neutral"))
+            end
+
+            if State.AIEnabled and not d.IsRagdoll and not d.PoseLocked and d.HP > 0 then
+                local torso = d.Torso
+                local floorY = getBaseFloorY()
+                local targetPos = Vector3.new(torso.Position.X, floorY + 3.05, torso.Position.Z)
+
+                if d.Role == "Medic" then
+                    -- Ищем ближайшего раненого или лежащего манекена
+                    local patient = nil
+                    local bestDist = 45
+                    for _, other in ipairs(Dummies) do
+                        if other ~= d and other.Model.Parent and (other.HP < 85 or other.IsRagdoll) then
+                            local dist = (other.Torso.Position - torso.Position).Magnitude
+                            if dist < bestDist then
+                                bestDist = dist
+                                patient = other
+                            end
+                        end
+                    end
+
+                    if patient then
+                        local dir = Vector3.new(patient.Torso.Position.X - torso.Position.X, 0, patient.Torso.Position.Z - torso.Position.Z)
+                        local dist = dir.Magnitude
+                        if dist > 3.6 then
+                            local move = dir.Unit * (6.2 * dt)
+                            torso.CFrame = CFrame.lookAt(targetPos + move, targetPos + move + dir.Unit)
+                            -- Простая анимация ходьбы
+                            local swing = math.sin(now * 9) * 0.45
+                            d.Joints.LeftHip.Motor.C0 = d.Joints.LeftHip.BaseC0 * CFrame.Angles(swing, 0, 0)
+                            d.Joints.RightHip.Motor.C0 = d.Joints.RightHip.BaseC0 * CFrame.Angles(-swing, 0, 0)
+                            d.Joints.LeftShoulder.Motor.C0 = d.Joints.LeftShoulder.BaseC0 * CFrame.Angles(-swing * 0.6, 0, 0)
+                            d.Joints.RightShoulder.Motor.C0 = d.Joints.RightShoulder.BaseC0 * CFrame.Angles(swing * 0.6, 0, 0)
+                            setEmotion(d, "Neutral")
+                        else
+                            -- Подошёл: встаёт на колено и бинтует пациента!
+                            torso.CFrame = CFrame.lookAt(Vector3.new(torso.Position.X, floorY + 2.55, torso.Position.Z), Vector3.new(patient.Torso.Position.X, floorY + 2.55, patient.Torso.Position.Z))
+                            d.Joints.RightHip.Motor.C0 = d.Joints.RightHip.BaseC0 * CFrame.Angles(math.rad(68), 0, 0)
+                            d.Joints.LeftHip.Motor.C0 = d.Joints.LeftHip.BaseC0 * CFrame.Angles(math.rad(-20), 0, 0)
+                            d.Joints.LeftShoulder.Motor.C0 = d.Joints.LeftShoulder.BaseC0 * CFrame.Angles(math.rad(55), 0, math.rad(-14))
+                            d.Joints.RightShoulder.Motor.C0 = d.Joints.RightShoulder.BaseC0 * CFrame.Angles(math.rad(62), 0, math.rad(14))
+                            setEmotion(d, "Healing")
+                            d.ActionTimer = d.ActionTimer + dt
+                            if d.ActionTimer >= 0.9 then
+                                d.ActionTimer = 0
+                                attachBandageVisual(patient)
+                                healDummy(patient, 28)
+                            end
+                        end
+                    end
+
+                elseif d.Role == "Fighter" then
+                    local enemy = nil
+                    local bestDist = 38
+                    for _, other in ipairs(Dummies) do
+                        if other ~= d and other.Model.Parent and other.HP > 0 and not other.IsRagdoll then
+                            local dist = (other.Torso.Position - torso.Position).Magnitude
+                            if dist < bestDist then
+                                bestDist = dist
+                                enemy = other
+                            end
+                        end
+                    end
+
+                    if enemy then
+                        local dir = Vector3.new(enemy.Torso.Position.X - torso.Position.X, 0, enemy.Torso.Position.Z - torso.Position.Z)
+                        local dist = dir.Magnitude
+                        if dist > 3.2 then
+                            local move = dir.Unit * (6.8 * dt)
+                            torso.CFrame = CFrame.lookAt(targetPos + move, targetPos + move + dir.Unit)
+                            local swing = math.sin(now * 10) * 0.55
+                            d.Joints.LeftHip.Motor.C0 = d.Joints.LeftHip.BaseC0 * CFrame.Angles(swing, 0, 0)
+                            d.Joints.RightHip.Motor.C0 = d.Joints.RightHip.BaseC0 * CFrame.Angles(-swing, 0, 0)
+                        else
+                            torso.CFrame = CFrame.lookAt(targetPos, targetPos + dir.Unit)
+                            setEmotion(d, "Angry")
+                            d.ActionTimer = d.ActionTimer + dt
+                            if d.ActionTimer >= 1.1 then
+                                d.ActionTimer = 0
+                                d.Joints.RightShoulder.Motor.C0 = d.Joints.RightShoulder.BaseC0 * CFrame.Angles(math.rad(95), 0, 0)
+                                damageDummy(enemy, 22, enemy.Torso.Position, dir.Unit * 22 + Vector3.new(0, 10, 0))
+                                task.delay(0.2, function()
+                                    if d.Joints and d.Joints.RightShoulder and d.Joints.RightShoulder.Motor then
+                                        d.Joints.RightShoulder.Motor.C0 = d.Joints.RightShoulder.BaseC0
+                                    end
+                                end)
+                            end
+                        end
+                    end
+
+                else
+                    -- Обычный манекен спокойно прогуливается
+                    d.WalkTimer = d.WalkTimer - dt
+                    if d.WalkTimer <= 0 then
+                        d.WalkTimer = math.random() * 3 + 2
+                        d.WalkDir = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5).Unit
+                    end
+                    local move = d.WalkDir * (2.6 * dt)
+                    local newPos = targetPos + move
+                    torso.CFrame = CFrame.lookAt(newPos, newPos + d.WalkDir)
+                    local swing = math.sin(now * 5.2) * 0.28
+                    d.Joints.LeftHip.Motor.C0 = d.Joints.LeftHip.BaseC0 * CFrame.Angles(swing, 0, 0)
+                    d.Joints.RightHip.Motor.C0 = d.Joints.RightHip.BaseC0 * CFrame.Angles(-swing, 0, 0)
+                end
+            end
+        end
+    end
+end
+
+-- =========================================================================
+-- СОВРЕМЕННОЕ СВОРАЧИВАЕМОЕ GUI МЕНЮ (SANDBOX)
+-- =========================================================================
+local Panel = Instance.new("Frame")
+Panel.Name = "MainPanel"
+Panel.Size = UDim2.new(0, 265, 0, 480)
+Panel.Position = UDim2.new(0, 16, 0.5, -240)
+Panel.BackgroundColor3 = Color3.fromRGB(22, 26, 34)
+Panel.BackgroundTransparency = 0.08
+Panel.BorderSizePixel = 0
+Panel.Active = true
+Panel.Draggable = true
+Panel.Parent = ScreenGui
+addCorner(Panel, 12)
+addStroke(Panel, Color3.fromRGB(70, 95, 130), 1.5)
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 40)
+Header.BackgroundColor3 = Color3.fromRGB(32, 40, 54)
+Header.BorderSizePixel = 0
+Header.Parent = Panel
+addCorner(Header, 12)
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -46, 1, 0)
+Title.Position = UDim2.new(0, 14, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "RAGDOLL SANDBOX  [K]"
+Title.TextColor3 = Color3.fromRGB(235, 244, 255)
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 13
+Title.Parent = Header
+
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Size = UDim2.new(0, 28, 0, 24)
+ToggleBtn.Position = UDim2.new(1, -36, 0.5, -12)
+ToggleBtn.BackgroundColor3 = Color3.fromRGB(58, 72, 96)
+ToggleBtn.Text = "—"
+ToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.TextSize = 14
+ToggleBtn.Parent = Header
+addCorner(ToggleBtn, 6)
+
+local Scroll = Instance.new("ScrollingFrame")
+Scroll.Size = UDim2.new(1, -16, 1, -52)
+Scroll.Position = UDim2.new(0, 8, 0, 46)
+Scroll.BackgroundTransparency = 1
+Scroll.ScrollBarThickness = 4
+Scroll.CanvasSize = UDim2.new(0, 0, 0, 760)
+Scroll.BorderSizePixel = 0
+Scroll.Parent = Panel
+
+local Layout = Instance.new("UIListLayout")
+Layout.Padding = UDim.new(0, 6)
+Layout.SortOrder = Enum.SortOrder.LayoutOrder
+Layout.Parent = Scroll
+
+local order = 0
+local function nextOrder()
+    order = order + 1
+    return order
+end
+
+local function makeSection(text)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -4, 0, 20)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = text
+    lbl.TextColor3 = Color3.fromRGB(130, 178, 255)
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 11
+    lbl.LayoutOrder = nextOrder()
+    lbl.Parent = Scroll
+end
+
+local function makeGridRow(cols, height)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -4, 0, height or 32)
+    row.BackgroundTransparency = 1
+    row.LayoutOrder = nextOrder()
+    row.Parent = Scroll
+
+    local gl = Instance.new("UIGridLayout")
+    gl.CellSize = UDim2.new(1 / cols, -4, 1, 0)
+    gl.CellPadding = UDim2.new(0, 4, 0, 4)
+    gl.SortOrder = Enum.SortOrder.LayoutOrder
+    gl.Parent = row
+    return row
+end
+
+local function makeBtn(parent, text, color, callback)
+    local b = Instance.new("TextButton")
+    b.BackgroundColor3 = color or Color3.fromRGB(46, 56, 74)
+    b.Text = text
+    b.TextColor3 = Color3.fromRGB(245, 248, 255)
+    b.Font = Enum.Font.GothamSemibold
+    b.TextSize = 11
+    b.BorderSizePixel = 0
+    b.Size = UDim2.new(1, -4, 0, 30)
+    b.LayoutOrder = nextOrder()
+    b.Parent = parent
+    addCorner(b, 7)
+    b.MouseButton1Click:Connect(callback)
+    return b
+end
+
+-- === СЕКЦИЯ: СПАВН ===
+makeSection("СПАВН МАНЕКЕНОВ")
+local spawnRow = makeGridRow(3, 32)
+makeBtn(spawnRow, "Манекен", Color3.fromRGB(58, 76, 108), function() createDummy("Normal") end)
+makeBtn(spawnRow, "Медик", Color3.fromRGB(36, 140, 78), function() createDummy("Medic") end)
+makeBtn(spawnRow, "Боец", Color3.fromRGB(168, 56, 56), function() createDummy("Fighter") end)
+
+makeBtn(Scroll, "✨ Сцена лечения (как на фото)", Color3.fromRGB(42, 162, 92), function()
+    spawnHealSceneFromImage()
+end)
+
+-- === СЕКЦИЯ: ОРУЖИЯ И ИНСТРУМЕНТЫ ===
+makeSection("ОРУЖИЯ И ИНСТРУМЕНТЫ (ЛКМ)")
+local toolButtons = {}
+local toolsList = {
+    {"Grab", "✋ Захват"},
+    {"Bandage", "🩹 Бинт"},
+    {"Katana", "⚔ Катана"},
+    {"Hammer", "🔨 Молот"},
+    {"Bat", "🏏 Бита"},
+    {"Pistol", "🔫 Пистолет"},
+    {"Shotgun", "💥 Дробовик"},
+    {"RPG", "🚀 Ракетница"},
+}
+
+local toolRow1 = makeGridRow(2, 30)
+local toolRow2 = makeGridRow(2, 30)
+local toolRow3 = makeGridRow(2, 30)
+local toolRow4 = makeGridRow(2, 30)
+local toolRows = {toolRow1, toolRow1, toolRow2, toolRow2, toolRow3, toolRow3, toolRow4, toolRow4}
+
+local function selectTool(id)
+    State.SelectedTool = id
+    releaseGrab()
+    updateEquippedWeaponVisual()
+    for tid, btn in pairs(toolButtons) do
+        btn.BackgroundColor3 = (tid == id) and Color3.fromRGB(68, 130, 235) or Color3.fromRGB(44, 52, 68)
+    end
+end
+
+for idx, info in ipairs(toolsList) do
+    local tid, label = info[1], info[2]
+    local btn = makeBtn(toolRows[idx], label, Color3.fromRGB(44, 52, 68), function()
+        selectTool(tid)
+    end)
+    toolButtons[tid] = btn
+end
+selectTool("Grab")
+
+-- === СЕКЦИЯ: ЭМОЦИИ ===
+makeSection("ЭМОЦИИ (ВЫБРАННОМУ)")
+local emoRow1 = makeGridRow(3, 28)
+local emoRow2 = makeGridRow(4, 28)
+local emos = {
+    {"Happy", "😊 Радость", emoRow1},
+    {"Neutral", "😐 Спокойн.", emoRow1},
+    {"Healing", "🩺 Забота", emoRow1},
+    {"Angry", "😠 Злость", emoRow2},
+    {"Scared", "😱 Страх", emoRow2},
+    {"Hurt", "😣 Боль", emoRow2},
+    {"KO", "😵 KO", emoRow2},
+}
+for _, info in ipairs(emos) do
+    local eid, label, row = info[1], info[2], info[3]
+    makeBtn(row, label, Color3.fromRGB(52, 60, 78), function()
+        if State.SelectedDummy and State.SelectedDummy.Model.Parent then
+            setEmotion(State.SelectedDummy, eid)
+        else
+            for _, d in ipairs(Dummies) do setEmotion(d, eid) end
+        end
+    end)
+end
+
+-- === СЕКЦИЯ: ОРГАНЫ, АРЕНА И ФИЗИКА ===
+makeSection("ОРГАНЫ, МИР И ФИЗИКА")
+local xrayBtn
+xrayBtn = makeBtn(Scroll, "🫁 Органы X-Ray: ВЫКЛ", Color3.fromRGB(98, 52, 82), function()
+    State.XRay = not State.XRay
+    xrayBtn.Text = State.XRay and "🫁 Органы X-Ray: ВКЛ" or "🫁 Органы X-Ray: ВЫКЛ"
+    xrayBtn.BackgroundColor3 = State.XRay and Color3.fromRGB(185, 65, 110) or Color3.fromRGB(98, 52, 82)
+    for _, d in ipairs(Dummies) do
+        applyXRayToDummy(d, State.XRay)
+    end
+end)
+
+local aiBtn
+aiBtn = makeBtn(Scroll, "🤖 Взаимодействие ИИ: ВКЛ", Color3.fromRGB(45, 115, 125), function()
+    State.AIEnabled = not State.AIEnabled
+    aiBtn.Text = State.AIEnabled and "🤖 Взаимодействие ИИ: ВКЛ" or "🤖 Взаимодействие ИИ: ВЫКЛ"
+    aiBtn.BackgroundColor3 = State.AIEnabled and Color3.fromRGB(45, 115, 125) or Color3.fromRGB(60, 65, 78)
+end)
+
+local arenaBtn
+arenaBtn = makeBtn(Scroll, "🟩 Зелёная арена (как на фото): ВЫКЛ", Color3.fromRGB(48, 108, 62), function()
+    toggleArena(not State.ArenaEnabled)
+    arenaBtn.Text = State.ArenaEnabled and "🟩 Зелёная арена (как на фото): ВКЛ" or "🟩 Зелёная арена (как на фото): ВЫКЛ"
+    arenaBtn.BackgroundColor3 = State.ArenaEnabled and Color3.fromRGB(46, 168, 78) or Color3.fromRGB(48, 108, 62)
+end)
+
+local physRow1 = makeGridRow(2, 30)
+makeBtn(physRow1, "Уронить всех", Color3.fromRGB(145, 82, 42), function()
+    for _, d in ipairs(Dummies) do
+        d.PoseLocked = false
+        setRagdoll(d, true, d.Torso.Position, Vector3.new(math.random(-6, 6), 6, math.random(-6, 6)))
+    end
+end)
+makeBtn(physRow1, "Поднять всех", Color3.fromRGB(52, 128, 86), function()
+    for _, d in ipairs(Dummies) do
+        d.PoseLocked = false
+        setRagdoll(d, false)
+    end
+end)
+
+local physRow2 = makeGridRow(2, 30)
+makeBtn(physRow2, "Вылечить всех", Color3.fromRGB(40, 155, 92), function()
+    for _, d in ipairs(Dummies) do
+        d.HP = 100
+        removeBandageVisual(d)
+        applyXRayToDummy(d, State.XRay)
+        setEmotion(d, "Happy")
+        spawnHealPlusEffect(d.Head.Position + Vector3.new(0, 1, 0), 2)
+    end
+end)
+makeBtn(physRow2, "Очистить всё", Color3.fromRGB(150, 48, 52), function()
+    for _, d in ipairs(Dummies) do
+        if d.Model then d.Model:Destroy() end
+    end
+    table.clear(Dummies)
+    State.SelectedDummy = nil
+    releaseGrab()
+end)
+
+-- Адаптивный размер меню (удобно и на телефоне, и на ПК)
+local function getPanelHeight()
+    local vpY = Camera and Camera.ViewportSize.Y or 720
+    return math.clamp(math.floor(vpY - 96), 240, 480)
+end
+
+-- Плавающая кнопка меню (для телефона, чтобы не нужна была клавиша K)
+local MobileMenuBtn = Instance.new("TextButton")
+MobileMenuBtn.Name = "FloatingMenuToggle"
+MobileMenuBtn.Size = UDim2.new(0, 96, 0, 36)
+MobileMenuBtn.Position = UDim2.new(0, 14, 0, 14)
+MobileMenuBtn.BackgroundColor3 = Color3.fromRGB(28, 36, 48)
+MobileMenuBtn.BackgroundTransparency = 0.12
+MobileMenuBtn.Text = "☰ МЕНЮ"
+MobileMenuBtn.TextColor3 = Color3.fromRGB(240, 246, 255)
+MobileMenuBtn.Font = Enum.Font.GothamBold
+MobileMenuBtn.TextSize = 12
+MobileMenuBtn.Parent = ScreenGui
+addCorner(MobileMenuBtn, 10)
+addStroke(MobileMenuBtn, Color3.fromRGB(85, 130, 210), 1.5)
+
+-- Прицел по центру (для стрельбы/лечения на телефоне)
+local Crosshair = Instance.new("Frame")
+Crosshair.Name = "CenterCrosshair"
+Crosshair.Size = UDim2.new(0, 10, 0, 10)
+Crosshair.AnchorPoint = Vector2.new(0.5, 0.5)
+Crosshair.Position = UDim2.new(0.5, 0, 0.5, 0)
+Crosshair.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+Crosshair.BackgroundTransparency = 0.25
+Crosshair.Visible = UserInputService.TouchEnabled
+Crosshair.Parent = ScreenGui
+addCorner(Crosshair, 6)
+addStroke(Crosshair, Color3.fromRGB(20, 24, 32), 1.5)
+
+-- Сворачивание меню
+local function toggleMenu()
+    State.MenuOpen = not State.MenuOpen
+    Scroll.Visible = State.MenuOpen
+    Panel.Visible = true
+    local h = getPanelHeight()
+    Panel.Size = State.MenuOpen and UDim2.new(0, 265, 0, h) or UDim2.new(0, 265, 0, 40)
+    Panel.Position = UDim2.new(0, 14, 0, 58)
+    ToggleBtn.Text = State.MenuOpen and "—" or "+"
+    MobileMenuBtn.Text = State.MenuOpen and "✕ СКРЫТЬ" or "☰ МЕНЮ"
+end
+ToggleBtn.MouseButton1Click:Connect(toggleMenu)
+MobileMenuBtn.MouseButton1Click:Connect(toggleMenu)
+
+-- Если телефон — сразу подстраиваем высоту и делаем компактные кнопки действий справа
+if UserInputService.TouchEnabled then
+    Panel.Size = UDim2.new(0, 265, 0, getPanelHeight())
+    Panel.Position = UDim2.new(0, 14, 0, 58)
+
+    local ActionPad = Instance.new("Frame")
+    ActionPad.Name = "MobileActionPad"
+    ActionPad.Size = UDim2.new(0, 165, 0, 128)
+    ActionPad.Position = UDim2.new(1, -180, 1, -220)
+    ActionPad.BackgroundTransparency = 1
+    ActionPad.Parent = ScreenGui
+
+    -- Главная кнопка действия (стрелять / ударить / бинтовать по прицелу)
+    local UseBtn = Instance.new("TextButton")
+    UseBtn.Size = UDim2.new(0, 74, 0, 74)
+    UseBtn.Position = UDim2.new(1, -76, 1, -76)
+    UseBtn.BackgroundColor3 = Color3.fromRGB(58, 130, 240)
+    UseBtn.BackgroundTransparency = 0.1
+    UseBtn.Text = "⚡"
+    UseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    UseBtn.Font = Enum.Font.GothamBold
+    UseBtn.TextSize = 28
+    UseBtn.Parent = ActionPad
+    addCorner(UseBtn, 37)
+    addStroke(UseBtn, Color3.fromRGB(215, 232, 255), 2)
+
+    UseBtn.MouseButton1Down:Connect(function()
+        local center = Vector2.new(Camera.ViewportSize.X * 0.5, Camera.ViewportSize.Y * 0.5)
+        useSelectedTool(center, nil)
+    end)
+    UseBtn.MouseButton1Up:Connect(function()
+        if State.Grabbing then releaseGrab() end
+    end)
+
+    -- Быстрый переключатель Захвата
+    local QuickGrabBtn = Instance.new("TextButton")
+    QuickGrabBtn.Size = UDim2.new(0, 54, 0, 42)
+    QuickGrabBtn.Position = UDim2.new(0, 18, 1, -46)
+    QuickGrabBtn.BackgroundColor3 = Color3.fromRGB(48, 62, 86)
+    QuickGrabBtn.BackgroundTransparency = 0.12
+    QuickGrabBtn.Text = "✋"
+    QuickGrabBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    QuickGrabBtn.Font = Enum.Font.GothamBold
+    QuickGrabBtn.TextSize = 18
+    QuickGrabBtn.Parent = ActionPad
+    addCorner(QuickGrabBtn, 12)
+    addStroke(QuickGrabBtn, Color3.fromRGB(115, 145, 195), 1.5)
+    QuickGrabBtn.MouseButton1Click:Connect(function()
+        selectTool("Grab")
+    end)
+
+    -- Быстрый переключатель X-Ray органов
+    local QuickXRayBtn = Instance.new("TextButton")
+    QuickXRayBtn.Size = UDim2.new(0, 54, 0, 42)
+    QuickXRayBtn.Position = UDim2.new(0, 18, 0, 32)
+    QuickXRayBtn.BackgroundColor3 = Color3.fromRGB(112, 56, 92)
+    QuickXRayBtn.BackgroundTransparency = 0.12
+    QuickXRayBtn.Text = "🫁"
+    QuickXRayBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    QuickXRayBtn.Font = Enum.Font.GothamBold
+    QuickXRayBtn.TextSize = 18
+    QuickXRayBtn.Parent = ActionPad
+    addCorner(QuickXRayBtn, 12)
+    addStroke(QuickXRayBtn, Color3.fromRGB(205, 120, 168), 1.5)
+    QuickXRayBtn.MouseButton1Click:Connect(function()
+        State.XRay = not State.XRay
+        xrayBtn.Text = State.XRay and "🫁 Органы X-Ray: ВКЛ" or "🫁 Органы X-Ray: ВЫКЛ"
+        xrayBtn.BackgroundColor3 = State.XRay and Color3.fromRGB(185, 65, 110) or Color3.fromRGB(98, 52, 82)
+        for _, d in ipairs(Dummies) do
+            applyXRayToDummy(d, State.XRay)
+        end
+    end)
+
+    -- Быстрый переключатель Бинта
+    local QuickHealBtn = Instance.new("TextButton")
+    QuickHealBtn.Size = UDim2.new(0, 54, 0, 42)
+    QuickHealBtn.Position = UDim2.new(1, -66, 0, 0)
+    QuickHealBtn.BackgroundColor3 = Color3.fromRGB(40, 150, 88)
+    QuickHealBtn.BackgroundTransparency = 0.12
+    QuickHealBtn.Text = "🩹"
+    QuickHealBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    QuickHealBtn.Font = Enum.Font.GothamBold
+    QuickHealBtn.TextSize = 18
+    QuickHealBtn.Parent = ActionPad
+    addCorner(QuickHealBtn, 12)
+    addStroke(QuickHealBtn, Color3.fromRGB(130, 235, 165), 1.5)
+    QuickHealBtn.MouseButton1Click:Connect(function()
+        selectTool("Bandage")
+    end)
+
+    -- На телефоне по умолчанию сворачиваем меню, чтобы сразу видеть сцену
+    toggleMenu()
+end
+
+-- =========================================================================
+-- ОБРАБОТКА ВВОДА (ПК + ТЕЛЕФОН) И ОСНОВНОЙ ЦИКЛ RENDER / HEARTBEAT
+-- =========================================================================
+track(UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+    if input.KeyCode == Enum.KeyCode.K then
+        toggleMenu()
+    elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+        useSelectedTool(Vector2.new(Mouse.X, Mouse.Y), nil)
+    elseif input.UserInputType == Enum.UserInputType.Touch then
+        local pos = Vector2.new(input.Position.X, input.Position.Y)
+        -- Тап по манекену сразу хватает его (если включён Захват) или применяет инструмент
+        useSelectedTool(pos, input)
+    end
+end))
+
+track(UserInputService.InputChanged:Connect(function(input)
+    if State.Grabbing and State.GrabTouchInput == input and input.UserInputType == Enum.UserInputType.Touch then
+        State.GrabScreenPos = Vector2.new(input.Position.X, input.Position.Y)
+    end
+end))
+
+track(UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and State.Grabbing then
+        releaseGrab()
+    elseif input.UserInputType == Enum.UserInputType.Touch and State.Grabbing and State.GrabTouchInput == input then
+        releaseGrab()
+    end
+end))
+
+track(RunService.RenderStepped:Connect(function(dt)
+    -- Позиционирование 3D-модели выбранного оружия перед камерой
+    if ActiveWeaponModel and ActiveWeaponModel.PrimaryPart then
+        local cf = Camera.CFrame * CFrame.new(1.55, -1.15, -2.5) * CFrame.Angles(math.rad(8), math.rad(-10), 0)
+        if State.SelectedTool == "Katana" or State.SelectedTool == "Hammer" or State.SelectedTool == "Bat" then
+            cf = Camera.CFrame * CFrame.new(1.45, -1.45, -2.3) * CFrame.Angles(math.rad(25), math.rad(-15), math.rad(-12))
+        end
+        ActiveWeaponModel:PivotTo(cf)
+    end
+
+    -- Обновление захвата рэгдолла (работает и с мышью, и с пальцем, и с кнопкой ⚡)
+    if State.Grabbing and State.GrabAlignPos and State.GrabPart and State.GrabPart.Parent then
+        local sx, sy
+        if State.GrabTouchInput and State.GrabScreenPos then
+            sx, sy = State.GrabScreenPos.X, State.GrabScreenPos.Y
+        elseif UserInputService.TouchEnabled then
+            sx, sy = Camera.ViewportSize.X * 0.5, Camera.ViewportSize.Y * 0.5
+        else
+            sx, sy = Mouse.X, Mouse.Y
+        end
+        local ray = Camera:ScreenPointToRay(sx, sy)
+        State.GrabAlignPos.Position = ray.Origin + ray.Direction * State.GrabDistance
+    end
+
+    -- Шаг ИИ и пульсации органов
+    stepAI(math.min(dt, 0.05))
+end))
+
+-- Функция полной очистки при повторном запуске
+_G.VisualRagdollSandboxCleanup = function()
+    releaseGrab()
+    for _, c in ipairs(Connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    table.clear(Connections)
+    if ActiveWeaponModel then ActiveWeaponModel:Destroy() end
+    if SandboxFolder then SandboxFolder:Destroy() end
+    if ScreenGui then ScreenGui:Destroy() end
+end
+
+-- Стартовый спавн: сразу включаем зелёную арену и сцену лечения как на картинке!
+toggleArena(true)
+arenaBtn.Text = "🟩 Зелёная арена (как на фото): ВКЛ"
+arenaBtn.BackgroundColor3 = Color3.fromRGB(46, 168, 78)
+spawnHealSceneFromImage()
